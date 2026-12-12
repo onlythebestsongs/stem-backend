@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 import requests
-from fastapi import FastAPI, BackgroundTasks, Query
+from fastapi import FastAPI, BackgroundTasks, Query, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 
 app = FastAPI()
@@ -74,46 +74,30 @@ def upload_mp3(video_id: str, stem_name: str, file_path: Path) -> str:
     return f"{SUPABASE_URL}/storage/v1/object/public/{BUCKET}/{object_path}"
 
 
-def process_video(video_id: str):
-    work_dir = Path(tempfile.mkdtemp(prefix=f"stem_{video_id}_"))
+def run_demucs_and_upload(video_id: str, audio_file_path: Path, work_dir: Path):
     try:
         upsert_job(video_id, "processing")
 
-        raw_audio = work_dir / "source.mp3"
-        yt_url = f"https://www.youtube.com/watch?v={video_id}"
-
+        wav_input = work_dir / "input.wav"
         subprocess.run(
-            [
-                "yt-dlp",
-                "--extractor-args", "youtube:player_client=tv,web",
-                "-x",
-                "--audio-format", "mp3",
-                "--audio-quality", "192K",
-                "-o", str(work_dir / "source.%(ext)s"),
-                yt_url,
-            ],
+            ["ffmpeg", "-y", "-i", str(audio_file_path), "-ac", "2", "-ar", "44100", str(wav_input)],
             check=True,
             timeout=180,
         )
 
         out_dir = work_dir / "separated"
         subprocess.run(
-            ["demucs", "--mp3", "--mp3-bitrate", "128", "-o", str(out_dir), str(raw_audio)],
+            ["demucs", "--mp3", "--mp3-bitrate", "128", "-o", str(out_dir), str(wav_input)],
             check=True,
             timeout=600,
         )
 
-        tracks_root = next(out_dir.iterdir()) / "source"
-        drums_src = tracks_root / "drums.mp3"
-        bass_src = tracks_root / "bass.mp3"
-        vocals_src = tracks_root / "vocals.mp3"
-        guitar_src = tracks_root / "other.mp3"
-
+        tracks_root = next(out_dir.iterdir()) / "input"
         urls = {
-            "drums": upload_mp3(video_id, "drums", drums_src),
-            "bass": upload_mp3(video_id, "bass", bass_src),
-            "guitar": upload_mp3(video_id, "guitar", guitar_src),
-            "vocals": upload_mp3(video_id, "vocals", vocals_src),
+            "drums": upload_mp3(video_id, "drums", tracks_root / "drums.mp3"),
+            "bass": upload_mp3(video_id, "bass", tracks_root / "bass.mp3"),
+            "guitar": upload_mp3(video_id, "guitar", tracks_root / "other.mp3"),
+            "vocals": upload_mp3(video_id, "vocals", tracks_root / "vocals.mp3"),
         }
 
         upsert_job(video_id, "ready", urls=urls)
@@ -124,7 +108,7 @@ def process_video(video_id: str):
 
 
 @app.get("/stems")
-def get_stems(background_tasks: BackgroundTasks, videoId: str = Query(...)):
+def get_stems(videoId: str = Query(...)):
     video_id = videoId.strip()
     job = get_job(video_id)
 
@@ -134,5 +118,25 @@ def get_stems(background_tasks: BackgroundTasks, videoId: str = Query(...)):
     if job and job.get("status") == "processing":
         return {"status": "processing"}
 
-    background_tasks.add_task(process_video, video_id)
+    return {"status": "need_upload"}
+
+
+@app.post("/split-file")
+async def split_file(
+    background_tasks: BackgroundTasks,
+    videoId: str = Form(...),
+    file: UploadFile = File(...),
+):
+    video_id = videoId.strip()
+    job = get_job(video_id)
+    if job and job.get("status") == "ready" and job.get("urls"):
+        return {"status": "ready", "urls": job["urls"]}
+
+    work_dir = Path(tempfile.mkdtemp(prefix=f"stem_{video_id}_"))
+    raw_path = work_dir / (file.filename or "audio.webm")
+    with open(raw_path, "wb") as f:
+        f.write(await file.read())
+
+    upsert_job(video_id, "processing")
+    background_tasks.add_task(run_demucs_and_upload, video_id, raw_path, work_dir)
     return {"status": "processing"}
