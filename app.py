@@ -85,6 +85,7 @@ def process_video(video_id: str):
         subprocess.run(
             [
                 "yt-dlp",
+                "--extractor-args", "youtube:player_client=tv,web",
                 "-x",
                 "--audio-format", "mp3",
                 "--audio-quality", "192K",
